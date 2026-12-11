@@ -47,10 +47,16 @@ const formatThread = (doc) => {
             classifications: c.classifications || []
         }))
         .sort((a, b) => parseTimestamp(a.comment_timestamp) - parseTimestamp(b.comment_timestamp));
-
     return {
         id: doc._id ? String(doc._id) : undefined,
         doi: doc.doi,
+        title: doc.title || null,
+        authors: doc.authors || [],
+        journal: doc.journal || null,
+        year: doc.year || null,
+        publisher: doc.publisher || null,
+        abstract: doc.abstract || null,
+        url: doc.url || null,
         num_commenti: formattedComments.length,
         commenti: formattedComments
     };
@@ -191,18 +197,27 @@ router.get("/my-classifications", async (req, res) => {
  */
 router.get(["/random-dois", "/random-dois/:N"], async (req, res) => {
     try {
-        const N = Math.max(1, parseInt(req.params.N, 10) || 1);
+       const N = Math.max(1, parseInt(req.params.N, 10) || 1);
         const sampleSize = Math.max(50, N * 5);
+        const details = req.query.details === "1";
 
         const rawSample = await Comment.aggregate([
             { $sample: { size: sampleSize } },
-            { $project: { doi: 1, "commenti.classifications": 1 } }
+            { $project: {
+                doi: 1, title: 1, authors: 1, journal: 1, year: 1,
+                "commenti.classifications": 1
+            } }
         ]);
 
         rawSample.sort((a, b) => countClassifications(a) - countClassifications(b));
 
-        const selectedDois = rawSample.slice(0, N).map((doc) => doc.doi);
-        res.json(selectedDois);
+        const selected = rawSample.slice(0, N).map((doc) =>
+            details
+                ? { doi: doc.doi, title: doc.title || null, authors: doc.authors || [],
+                    journal: doc.journal || null, year: doc.year || null }
+                : doc.doi
+        );
+        res.json(selected);
     } catch (err) {
         console.error("Errore in /random-dois:", err);
         res.status(500).json({ error: err.message });

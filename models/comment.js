@@ -42,6 +42,14 @@ const DoiThreadSchema = new mongoose.Schema({
         type: Number,
         default: 0
     },
+    title:     { type: String, default: null },
+    authors:   { type: [String], default: [] },
+    journal:   { type: String, default: null },
+    year:      { type: Number, default: null },
+    publisher: { type: String, default: null },
+    abstract:  { type: String, default: null },
+    url:       { type: String, default: null },
+    crossref_status: { type: String, default: null }, // ok | not_found | error
     commenti: {
         type: [SingleCommentSchema],
         default: []
