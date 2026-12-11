@@ -95,6 +95,86 @@ router.get("/categories", async (req, res) => {
 
 /**
  * @swagger
+ * /api/comments/my-classifications:
+ *   get:
+ *     summary: Restituisce tutti i commenti già classificati dall'utente loggato
+ *     parameters:
+ *       - in: query
+ *         name: user
+ *         schema:
+ *           type: string
+ *         required: false
+ *         description: Opzionale; se omesso usa automaticamente lo username del token
+ *     responses:
+ *       200:
+ *         description: Lista dei commenti classificati dall'utente con relative categorie
+ */
+router.get("/my-classifications", async (req, res) => {
+    try {
+        const targetUser =
+            (req.user && req.user.username) ||
+            (req.query.user && String(req.query.user).trim());
+
+        if (!targetUser) {
+            return res.status(400).json({ error: "Utente non identificato" });
+        }
+
+        const docs = await Comment.find({
+            "commenti.classifications.user": targetUser
+        }).lean();
+
+        const classifiedComments = [];
+
+        for (const doc of docs) {
+            const rawComments = Array.isArray(doc.commenti) ? doc.commenti : [];
+
+            rawComments.forEach((c, idx) => {
+                const allClassifications = Array.isArray(c.classifications)
+                    ? c.classifications
+                    : [];
+
+                const myClassifications = allClassifications
+                    .filter((cl) => cl.user === targetUser)
+                    .sort((a, b) => new Date(b.timestamp || 0) - new Date(a.timestamp || 0));
+
+                if (myClassifications.length > 0) {
+                    classifiedComments.push({
+                        doi: doc.doi,
+                        comment_index: idx,
+                        comment_id: c._id ? String(c._id) : `${doc.doi}::${idx}`,
+                        html: c.html || "",
+                        comment_timestamp: c["comment timestamp"] || "",
+                        anon_user: c.anon_user || "",
+                        is_from_author: Boolean(c.is_from_author),
+                        my_classifications: myClassifications,
+                        classifications: allClassifications,
+                        last_classified_at: myClassifications[0].timestamp || null
+                    });
+                }
+            });
+        }
+
+        // Ordina dalla classificazione più recente alla più vecchia
+        classifiedComments.sort(
+            (a, b) => new Date(b.last_classified_at || 0) - new Date(a.last_classified_at || 0)
+        );
+
+        const uniqueDois = new Set(classifiedComments.map((item) => item.doi));
+
+        res.json({
+            user: targetUser,
+            total_comments: classifiedComments.length,
+            total_dois: uniqueDois.size,
+            comments: classifiedComments
+        });
+    } catch (err) {
+        console.error("Errore in /my-classifications:", err);
+        res.status(500).json({ error: err.message });
+    }
+});
+
+/**
+ * @swagger
  * /api/comments/random-dois/{N}:
  *   get:
  *     summary: Restituisce solo N DOI randomici (senza commenti), dando priorità ai meno classificati
@@ -233,21 +313,24 @@ router.get(["/by-doi", "/by-doi/*doi"], async (req, res) => {
  */
 router.post(["/classify", "/classify/:commentId"], async (req, res) => {
     try {
-        const { doi, comment_index, category, user } = req.body;
+        const { doi, comment_index, category } = req.body;
+        const effectiveUser =
+            (req.user && req.user.username) ||
+            (req.body.user && String(req.body.user).trim());
         const commentId = req.params.commentId || req.body.comment_id;
 
-        if (!category || !user) {
+        if (!category || !effectiveUser) {
             return res.status(400).json({ error: "I campi 'category' e 'user' sono obbligatori" });
         }
 
-        const cleanCategory = category.trim().toLowerCase();
+        const cleanCategory = String(category).trim().toLowerCase();
         if (cleanCategory.length === 0) {
             return res.status(400).json({ error: "La categoria non può essere vuota" });
         }
 
         const classificationEntry = {
             category: cleanCategory,
-            user: user.trim(),
+            user: effectiveUser,
             timestamp: new Date()
         };
 
@@ -289,7 +372,7 @@ router.post(["/classify", "/classify/:commentId"], async (req, res) => {
             return res.status(404).json({ error: "DOI o commento non trovato" });
         }
 
-        await registerCustomCategory(cleanCategory, user.trim());
+        await registerCustomCategory(cleanCategory, effectiveUser);
 
         res.json(formatThread(updatedDoc));
     } catch (err) {
