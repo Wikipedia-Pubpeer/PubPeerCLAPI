@@ -8,6 +8,7 @@ const swaggerUi = require("swagger-ui-express");
 
 const commentRoutes = require("./routes/comments");
 const userRoutes = require("./routes/users");
+const adminRoutes = require("./routes/admin");
 const { verifyUserToken } = require("./utils/auth");
 
 const app = express();
@@ -21,7 +22,8 @@ const PUBLIC_PATHS = new Set(["/api/users/register", "/api/users/login"]);
 
 app.use((req, res, next) => {
   const cleanPath = req.path.replace(/\/+$/, "") || "/";
-  if (cleanPath.startsWith("/api-docs") || PUBLIC_PATHS.has(cleanPath)) {
+  // /api/admin/* è protetto dal proprio middleware (header x-admin-key)
+  if (cleanPath.startsWith("/api-docs") || cleanPath.startsWith("/api/admin") || PUBLIC_PATHS.has(cleanPath)) {
     return next();
   }
 
@@ -78,6 +80,7 @@ app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerDocs));
 // ----------------- ROUTES -----------------
 app.use("/api/comments", commentRoutes);
 app.use("/api/users", userRoutes);
+app.use("/api/admin", adminRoutes);
 
 app.get("/", (req, res) => {
   res.send("Server Node.js con MongoDB e Swagger funzionante!");

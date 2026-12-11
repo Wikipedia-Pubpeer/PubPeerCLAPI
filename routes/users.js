@@ -1,12 +1,20 @@
 const express = require("express");
 const router = express.Router();
 const User = require("../models/user");
+const Group = require("../models/group");
 const {
     resolveGroupFromKey,
     hashPassword,
     verifyPassword,
     signUserToken
 } = require("../utils/auth");
+
+// Cerca la chiave nei gruppi dinamici (MongoDB); se non c'è, ripiega su GROUP_KEYS del .env
+const resolveGroup = async (key) => {
+    const clean = String(key).trim();
+    const dbGroup = await Group.findOne({ key: clean }).lean();
+    return dbGroup ? dbGroup.name : resolveGroupFromKey(clean);
+};
 
 const formatUser = (user) => ({
     id: String(user._id),
@@ -19,7 +27,7 @@ const formatUser = (user) => ({
  * @swagger
  * /api/users/register:
  *   post:
- *     summary: Registra un utente tramite una delle 5 chiavi di gruppo del .env
+ *     summary: Registra un utente tramite la chiave di un gruppo (collection groups, con fallback su GROUP_KEYS del .env)
  *     security: []
  *     requestBody:
  *       required: true
@@ -58,7 +66,7 @@ router.post("/register", async (req, res) => {
             return res.status(400).json({ error: "Password troppo corta (minimo 4 caratteri)" });
         }
 
-        const group = resolveGroupFromKey(regKey);
+        const group = await resolveGroup(regKey);
         if (!group) {
             return res.status(403).json({ error: "Chiave di registrazione non valida" });
         }
