@@ -1,5 +1,6 @@
 const express = require("express");
 const router = express.Router();
+const mongoose = require("mongoose");
 const Comment = require("../models/comment");
 const Category = require("../models/category");
 
@@ -12,20 +13,57 @@ const defaultCategories = [
     "external link"
 ];
 
-// --- HELPER FUNCTION ---
-const formatComment = (doc) => {
+// --- HELPER FUNCTIONS ---
+const parseTimestamp = (ts) => {
+    if (!ts) return Number.MAX_SAFE_INTEGER;
+    const isoLike = String(ts).trim().replace(" ", "T");
+    const parsed = Date.parse(isoLike.endsWith("Z") ? isoLike : `${isoLike}Z`);
+    return Number.isNaN(parsed) ? Number.MAX_SAFE_INTEGER : parsed;
+};
+
+const countClassifications = (thread) => {
+    if (!Array.isArray(thread.commenti)) return 0;
+    return thread.commenti.reduce(
+        (acc, c) => acc + (Array.isArray(c.classifications) ? c.classifications.length : 0),
+        0
+    );
+};
+
+const formatThread = (doc) => {
     if (!doc) return null;
+
+    const rawComments = Array.isArray(doc.commenti) ? doc.commenti : [];
+
+    // Conserva comment_index (posizione reale nell'array MongoDB) prima dell'ordinamento
+    const formattedComments = rawComments
+        .map((c, idx) => ({
+            comment_id: c._id ? String(c._id) : `${doc.doi}::${idx}`,
+            comment_index: idx,
+            doi: c.doi || doc.doi,
+            html: c.html || "",
+            comment_timestamp: c["comment timestamp"] || "",
+            anon_user: c.anon_user || "",
+            is_from_author: Boolean(c.is_from_author),
+            classifications: c.classifications || []
+        }))
+        .sort((a, b) => parseTimestamp(a.comment_timestamp) - parseTimestamp(b.comment_timestamp));
+
     return {
-        comment_id: doc.comment_id,
-        comment_content: doc.comment_content,
-        is_from_author: doc.is_from_author,
-        doi_article: doc.doi_articolo,
-        title_article: doc.titolo_articolo,
-        authors_article: doc.autori_articolo,
-        journal_article: doc.rivista_articolo,
-        url_article: doc.url_articolo,
-        classifications: doc.classifications || []
+        id: doc._id ? String(doc._id) : undefined,
+        doi: doc.doi,
+        num_commenti: formattedComments.length,
+        commenti: formattedComments
     };
+};
+
+const registerCustomCategory = async (cleanCategory, user) => {
+    if (!defaultCategories.includes(cleanCategory)) {
+        await Category.updateOne(
+            { name: cleanCategory },
+            { $setOnInsert: { name: cleanCategory, createdBy: user, createdAt: new Date() } },
+            { upsert: true }
+        );
+    }
 };
 
 /**
@@ -39,12 +77,8 @@ const formatComment = (doc) => {
  */
 router.get("/categories", async (req, res) => {
     try {
-        // Recupera tutte le categorie personalizzate dal DB
         const customCategories = await Category.find({}, "name createdBy createdAt");
-
         const customNames = customCategories.map((c) => c.name);
-
-        // Unisce le categorie di default e quelle create dagli utenti (senza duplicati)
         const allCategoryNames = Array.from(
             new Set([...defaultCategories, ...customNames])
         );
@@ -61,39 +95,62 @@ router.get("/categories", async (req, res) => {
 
 /**
  * @swagger
- * /api/comments/random/{N}:
+ * /api/comments/random-dois/{N}:
  *   get:
- *     summary: Restituisce N commenti randomici con priorità a quelli meno classificati
+ *     summary: Restituisce solo N DOI randomici (senza commenti), dando priorità ai meno classificati
  *     parameters:
  *       - in: path
  *         name: N
  *         schema:
  *           type: integer
- *         required: true
- *         description: Numero di commenti da restituire
+ *         required: false
+ *         description: Numero di DOI da restituire (default 1)
  *     responses:
  *       200:
- *         description: Lista di commenti completa
+ *         description: Lista di stringhe DOI
  */
-router.get("/random/:N", async (req, res) => {
+router.get(["/random-dois", "/random-dois/:N"], async (req, res) => {
     try {
-        const N = parseInt(req.params.N) || 1;
-        const sampleSize = 50;
+        const N = Math.max(1, parseInt(req.params.N, 10) || 1);
+        const sampleSize = Math.max(50, N * 5);
 
         const rawSample = await Comment.aggregate([
-            { $sample: { size: sampleSize } }
+            { $sample: { size: sampleSize } },
+            { $project: { doi: 1, "commenti.classifications": 1 } }
         ]);
 
-        rawSample.sort((a, b) => {
-            const aCount = a.classifications ? a.classifications.length : 0;
-            const bCount = b.classifications ? b.classifications.length : 0;
-            return aCount - bCount;
-        });
+        rawSample.sort((a, b) => countClassifications(a) - countClassifications(b));
 
-        const selected = rawSample.slice(0, N);
+        const selectedDois = rawSample.slice(0, N).map((doc) => doc.doi);
+        res.json(selectedDois);
+    } catch (err) {
+        console.error("Errore in /random-dois:", err);
+        res.status(500).json({ error: err.message });
+    }
+});
 
-        res.json(selected.map(formatComment));
+/**
+ * @swagger
+ * /api/comments/random:
+ *   get:
+ *     summary: Restituisce un singolo DOI randomico con tutti i suoi commenti ordinati per timestamp
+ *     responses:
+ *       200:
+ *         description: Oggetto DOI con la lista dei commenti
+ */
+router.get("/random", async (req, res) => {
+    try {
+        const rawSample = await Comment.aggregate([
+            { $sample: { size: 50 } }
+        ]);
 
+        if (!rawSample || rawSample.length === 0) {
+            return res.status(404).json({ error: "Nessun DOI trovato nel database" });
+        }
+
+        rawSample.sort((a, b) => countClassifications(a) - countClassifications(b));
+
+        res.json(formatThread(rawSample[0]));
     } catch (err) {
         console.error("Errore in /random:", err);
         res.status(500).json({ error: err.message });
@@ -102,16 +159,57 @@ router.get("/random/:N", async (req, res) => {
 
 /**
  * @swagger
- * /api/comments/classify/{id}:
- *   post:
- *     summary: Salva una classificazione per un commento e registra l'autore se la categoria è nuova
+ * /api/comments/by-doi:
+ *   get:
+ *     summary: Restituisce il DOI e la lista dei suoi commenti già ordinati per timestamp
  *     parameters:
- *       - in: path
- *         name: id
+ *       - in: query
+ *         name: doi
  *         schema:
- *           type: integer
+ *           type: string
  *         required: true
- *         description: ID del commento
+ *         description: DOI dell'articolo (es. 10.1038/nm.2984)
+ *     responses:
+ *       200:
+ *         description: Oggetto DOI con la lista dei commenti
+ */
+router.get(["/by-doi", "/by-doi/*doi"], async (req, res) => {
+    try {
+        const paramDoi = Array.isArray(req.params.doi)
+            ? req.params.doi.join("/")
+            : req.params.doi;
+        const rawDoi = req.query.doi || paramDoi;
+
+        if (!rawDoi) {
+            return res.status(400).json({ error: "Parametro 'doi' obbligatorio" });
+        }
+
+        let decodedDoi = rawDoi;
+        try {
+            decodedDoi = decodeURIComponent(rawDoi);
+        } catch {
+            decodedDoi = rawDoi;
+        }
+
+        const doi = decodedDoi.trim().toLowerCase();
+        const doc = await Comment.findOne({ doi });
+
+        if (!doc) {
+            return res.status(404).json({ error: "Nessun commento trovato per questo DOI" });
+        }
+
+        res.json(formatThread(doc));
+    } catch (err) {
+        console.error("Errore in /by-doi:", err);
+        res.status(500).json({ error: err.message });
+    }
+});
+
+/**
+ * @swagger
+ * /api/comments/classify:
+ *   post:
+ *     summary: Salva una classificazione per uno specifico commento di un DOI (e crea la categoria se nuova)
  *     requestBody:
  *       required: true
  *       content:
@@ -119,118 +217,83 @@ router.get("/random/:N", async (req, res) => {
  *           schema:
  *             type: object
  *             properties:
+ *               doi:
+ *                 type: string
+ *               comment_index:
+ *                 type: integer
+ *               comment_id:
+ *                 type: string
  *               category:
  *                 type: string
  *               user:
  *                 type: string
  *     responses:
  *       200:
- *         description: Commento aggiornato completo
+ *         description: Oggetto DOI aggiornato
  */
-router.post("/classify/:id", async (req, res) => {
+router.post(["/classify", "/classify/:commentId"], async (req, res) => {
     try {
-        const commentId = parseInt(req.params.id);
-        const { category, user } = req.body;
+        const { doi, comment_index, category, user } = req.body;
+        const commentId = req.params.commentId || req.body.comment_id;
 
         if (!category || !user) {
             return res.status(400).json({ error: "I campi 'category' e 'user' sono obbligatori" });
         }
 
         const cleanCategory = category.trim().toLowerCase();
-
         if (cleanCategory.length === 0) {
             return res.status(400).json({ error: "La categoria non può essere vuota" });
         }
 
-        // 1. Salva la classificazione sul commento
-        const updatedDoc = await Comment.findOneAndUpdate(
-            { comment_id: commentId },
-            { $push: { classifications: { category: cleanCategory, user } } },
-            { new: true }
-        );
+        const classificationEntry = {
+            category: cleanCategory,
+            user: user.trim(),
+            timestamp: new Date()
+        };
 
-        if (!updatedDoc) {
-            return res.status(404).json({ error: "Commento non trovato" });
-        }
+        let updatedDoc = null;
 
-        // 2. Se non fa parte di quelle predefinite, salva/registra il creatore originale nel DB
-        if (!defaultCategories.includes(cleanCategory)) {
-            await Category.updateOne(
-                { name: cleanCategory },
-                { $setOnInsert: { name: cleanCategory, createdBy: user, createdAt: new Date() } },
-                { upsert: true }
+        // Caso 1: identificazione tramite DOI + comment_index
+        if (doi !== undefined && comment_index !== undefined) {
+            const idx = parseInt(comment_index, 10);
+            if (Number.isNaN(idx) || idx < 0) {
+                return res.status(400).json({ error: "'comment_index' non valido" });
+            }
+
+            const cleanDoi = String(doi).trim().toLowerCase();
+            updatedDoc = await Comment.findOneAndUpdate(
+                {
+                    doi: cleanDoi,
+                    [`commenti.${idx}`]: { $exists: true }
+                },
+                {
+                    $push: { [`commenti.${idx}.classifications`]: classificationEntry }
+                },
+                { new: true }
             );
         }
-
-        res.json(formatComment(updatedDoc));
-
-    } catch (err) {
-        console.error("Errore in /classify:", err);
-        res.status(500).json({ error: err.message });
-    }
-});
-
-/**
- * @swagger
- * /api/comments/article/{id}:
- *   get:
- *     summary: Restituisce l'oggetto completo dato un ID commento
- *     parameters:
- *       - in: path
- *         name: id
- *         schema:
- *           type: integer
- *         required: true
- *         description: ID del commento
- *     responses:
- *       200:
- *         description: Oggetto commento completo
- */
-router.get("/article/:id", async (req, res) => {
-    try {
-        const commentId = parseInt(req.params.id);
-        const doc = await Comment.findOne({ comment_id: commentId });
-
-        if (!doc) return res.status(404).json({ error: "Commento non trovato" });
-
-        res.json(formatComment(doc));
-    } catch (err) {
-        console.error("Errore in /article:", err);
-        res.status(500).json({ error: err.message });
-    }
-});
-
-/**
- * @swagger
- * /api/comments/by-doi/{doi}:
- *   get:
- *     summary: Restituisce tutti i commenti per un articolo dato il DOI
- *     parameters:
- *       - in: path
- *         name: doi
- *         schema:
- *           type: string
- *         required: true
- *         description: DOI dell'articolo
- *     responses:
- *       200:
- *         description: Lista di commenti completa per il DOI
- */
-router.get("/by-doi/:doi", async (req, res) => {
-    try {
-        const doiRaw = decodeURIComponent(req.params.doi);
-        const doi = doiRaw.toLowerCase();
-
-        const comments = await Comment.find({ doi_articolo: doi }).sort({ comment_id: 1 });
-
-        if (!comments || comments.length === 0) {
-            return res.status(404).json({ error: "Nessun commento trovato per questo DOI" });
+        // Caso 2: identificazione tramite ObjectId del singolo subdocumento commento
+        else if (commentId && mongoose.Types.ObjectId.isValid(commentId)) {
+            updatedDoc = await Comment.findOneAndUpdate(
+                { "commenti._id": commentId },
+                { $push: { "commenti.$.classifications": classificationEntry } },
+                { new: true }
+            );
+        } else {
+            return res.status(400).json({
+                error: "Fornisci ('doi' e 'comment_index') oppure un 'comment_id' valido"
+            });
         }
 
-        res.json(comments.map(formatComment));
+        if (!updatedDoc) {
+            return res.status(404).json({ error: "DOI o commento non trovato" });
+        }
 
+        await registerCustomCategory(cleanCategory, user.trim());
+
+        res.json(formatThread(updatedDoc));
     } catch (err) {
-        console.error("Errore in /by-doi:", err);
+        console.error("Errore in /classify:", err);
         res.status(500).json({ error: err.message });
     }
 });

@@ -1,22 +1,51 @@
 const mongoose = require("mongoose");
 
-const CommentSchema = new mongoose.Schema({
-    comment_id: { type: Number, required: true, unique: true },
-    comment_content: { type: String, required: true },
-    is_from_author: { type: Boolean, default: false },
-    doi_articolo: { type: String, required: true },
-    titolo_articolo: { type: String, default: "" },
-    autori_articolo: { type: String, default: "" },
-    rivista_articolo: { type: String, default: "" },
-    url_articolo: { type: String, default: "" },
-    classifications: [{
-        category: { 
-            type: String, 
-            enum: ["methodological concerns", "figure anomalies", "clarification", "data validity", "ethical issues"] 
-        },
-        user: { type: String }, 
-        timestamp: { type: Date, default: Date.now }
-    }]
+const ClassificationSchema = new mongoose.Schema({
+    category: {
+        type: String,
+        required: true,
+        lowercase: true,
+        trim: true
+    },
+    user: {
+        type: String,
+        required: true,
+        trim: true
+    },
+    timestamp: {
+        type: Date,
+        default: Date.now
+    }
+}, { _id: false });
+
+const SingleCommentSchema = new mongoose.Schema({
+    doi: { type: String, required: true },
+    html: { type: String, required: true },
+    "comment timestamp": { type: String, default: "" },
+    anon_user: { type: String, default: "" },
+    is_from_author: { type: mongoose.Schema.Types.Mixed, default: 0 },
+    classifications: {
+        type: [ClassificationSchema],
+        default: []
+    }
+});
+
+const DoiThreadSchema = new mongoose.Schema({
+    doi: {
+        type: String,
+        required: true,
+        unique: true,
+        lowercase: true,
+        trim: true
+    },
+    num_commenti: {
+        type: Number,
+        default: 0
+    },
+    commenti: {
+        type: [SingleCommentSchema],
+        default: []
+    }
 }, { timestamps: true });
 
-module.exports = mongoose.model("Comment", CommentSchema);
+module.exports = mongoose.model("Comment", DoiThreadSchema);

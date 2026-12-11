@@ -7,24 +7,38 @@ const swaggerJsDoc = require("swagger-jsdoc");
 const swaggerUi = require("swagger-ui-express");
 
 const commentRoutes = require("./routes/comments");
+const userRoutes = require("./routes/users");
+const { verifyUserToken } = require("./utils/auth");
 
 const app = express();
 const port = process.env.PORT || 3000;
-
-// ----------------- API KEY -----------------
-const API_KEY = process.env.API_KEY;
 
 // ----------------- MIDDLEWARE -----------------
 app.use(cors());
 app.use(bodyParser.json());
 
-// Protezione API key (esclude Swagger)
+const PUBLIC_PATHS = new Set(["/api/users/register", "/api/users/login"]);
+
 app.use((req, res, next) => {
-  if (req.path.startsWith("/api-docs")) return next(); // Swagger libero
-  const key = req.header("x-api-key");
-  if (!key || key !== API_KEY) {
-    return res.status(401).json({ error: "Unauthorized: API key mancante o errata" });
+  const cleanPath = req.path.replace(/\/+$/, "") || "/";
+  if (cleanPath.startsWith("/api-docs") || PUBLIC_PATHS.has(cleanPath)) {
+    return next();
   }
+
+  // Accetta il token sia su header "x-api-key" sia su "Authorization: Bearer <token>"
+  const authHeader = req.header("authorization");
+  const bearerToken = authHeader && authHeader.startsWith("Bearer ")
+    ? authHeader.slice(7).trim()
+    : null;
+  const token = req.header("x-api-key") || bearerToken;
+
+  const decodedUser = verifyUserToken(token);
+  if (!decodedUser) {
+    return res.status(401).json({ error: "Unauthorized: effettua il login per accedere" });
+  }
+
+  // Rende username e group disponibili in tutte le rotte protette
+  req.user = decodedUser;
   next();
 });
 
@@ -40,8 +54,8 @@ const swaggerOptions = {
     servers: [
       {
         url: process.env.NODE_ENV === "production"
-          ? "https://pubpeerclassifierapi.onrender.com/" 
-          : `http://localhost:${port}`,        
+          ? "https://pubpeerclassifierapi.onrender.com/"
+          : `http://localhost:${port}`,
       },
     ],
     components: {
@@ -58,12 +72,12 @@ const swaggerOptions = {
   apis: ["./routes/*.js"],
 };
 
-
 const swaggerDocs = swaggerJsDoc(swaggerOptions);
 app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerDocs));
 
 // ----------------- ROUTES -----------------
 app.use("/api/comments", commentRoutes);
+app.use("/api/users", userRoutes);
 
 app.get("/", (req, res) => {
   res.send("Server Node.js con MongoDB e Swagger funzionante!");
