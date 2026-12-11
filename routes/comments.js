@@ -10,7 +10,8 @@ const defaultCategories = [
     "clarification",
     "data validity",
     "ethical issues",
-    "external link"
+    "external link",
+    "retraction notice",
 ];
 
 // --- HELPER FUNCTIONS ---
