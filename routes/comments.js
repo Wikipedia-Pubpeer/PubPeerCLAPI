@@ -73,6 +73,48 @@ const registerCustomCategory = async (cleanCategory, user) => {
     }
 };
 
+
+// --- PRIORITÀ DI ESTRAZIONE ---
+// Un DOI è "prioritario" se contiene almeno un commento senza classificazioni
+// (campo assente oppure array vuoto).
+const HAS_UNCLASSIFIED_COMMENT = {
+    commenti: { $elemMatch: { "classifications.0": { $exists: false } } }
+};
+
+const LIGHT_PROJECTION = {
+    doi: 1, title: 1, authors: 1, journal: 1, year: 1,
+    "commenti.classifications": 1
+};
+
+/**
+ * Restituisce fino a `limit` DOI (documenti "leggeri") in due fasi:
+ *   1. prima i DOI con almeno un commento privo di classificazioni;
+ *   2. solo se non bastano, gli altri DOI.
+ * In ciascuna fase si campiona a caso e si preferiscono i DOI con meno
+ * classificazioni totali (stessa euristica di prima).
+ */
+const pickDois = async (limit) => {
+    const sampleSize = Math.max(50, limit * 5);
+    const takeFrom = async (match, remaining) => {
+        const sample = await Comment.aggregate([
+            { $match: match },
+            { $sample: { size: Math.max(sampleSize, remaining) } },
+            { $project: LIGHT_PROJECTION }
+        ]);
+        sample.sort((a, b) => countClassifications(a) - countClassifications(b));
+        return sample.slice(0, remaining);
+    };
+
+    const prioritized = await takeFrom(HAS_UNCLASSIFIED_COMMENT, limit);
+    if (prioritized.length >= limit) return prioritized;
+
+    const others = await takeFrom(
+        { _id: { $nin: prioritized.map((d) => d._id) } },
+        limit - prioritized.length
+    );
+    return [...prioritized, ...others];
+};
+
 /**
  * @swagger
  * /api/comments/categories:
@@ -96,6 +138,135 @@ router.get("/categories", async (req, res) => {
         });
     } catch (err) {
         console.error("Errore nel recupero delle categorie:", err);
+        res.status(500).json({ error: err.message });
+    }
+});
+
+/**
+ * @swagger
+ * /api/comments/stats:
+ *   get:
+ *     summary: Avanzamento globale della classificazione (commenti con almeno una classificazione rispetto al totale)
+ *     responses:
+ *       200:
+ *         description: Conteggi globali e percentuale di avanzamento
+ */
+router.get("/stats", async (req, res) => {
+    try {
+        const [agg] = await Comment.aggregate([
+            {
+                $project: {
+                    total: { $size: { $ifNull: ["$commenti", []] } },
+                    classified: {
+                        $size: {
+                            $filter: {
+                                input: { $ifNull: ["$commenti", []] },
+                                as: "c",
+                                cond: { $gt: [{ $size: { $ifNull: ["$$c.classifications", []] } }, 0] }
+                            }
+                        }
+                    }
+                }
+            },
+            {
+                $group: {
+                    _id: null,
+                    total_dois: { $sum: 1 },
+                    total_comments: { $sum: "$total" },
+                    classified_comments: { $sum: "$classified" },
+                    dois_with_unclassified: {
+                        $sum: { $cond: [{ $lt: ["$classified", "$total"] }, 1, 0] }
+                    }
+                }
+            }
+        ]);
+
+        const totalComments = agg ? agg.total_comments : 0;
+        const classifiedComments = agg ? agg.classified_comments : 0;
+
+        res.json({
+            total_dois: agg ? agg.total_dois : 0,
+            dois_with_unclassified: agg ? agg.dois_with_unclassified : 0,
+            total_comments: totalComments,
+            classified_comments: classifiedComments,
+            unclassified_comments: totalComments - classifiedComments,
+            percent: totalComments
+                ? Math.round((classifiedComments / totalComments) * 1000) / 10
+                : 0
+        });
+    } catch (err) {
+        console.error("Errore in /stats:", err);
+        res.status(500).json({ error: err.message });
+    }
+});
+
+/**
+ * @swagger
+ * /api/comments/leaderboard:
+ *   get:
+ *     summary: Classifica degli utenti per numero di commenti classificati
+ *     parameters:
+ *       - in: query
+ *         name: limit
+ *         schema:
+ *           type: integer
+ *         required: false
+ *         description: Numero massimo di righe (default 20, max 100)
+ *     responses:
+ *       200:
+ *         description: Classifica ordinata e posizione dell'utente loggato
+ */
+router.get("/leaderboard", async (req, res) => {
+    try {
+        const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20));
+
+        // Un commento conta una sola volta per utente, anche se (dati storici)
+        // lo stesso utente lo avesse classificato più volte.
+        const rows = await Comment.aggregate([
+            { $project: { "commenti.classifications.user": 1 } },
+            { $unwind: { path: "$commenti", includeArrayIndex: "idx" } },
+            { $unwind: "$commenti.classifications" },
+            {
+                $group: {
+                    _id: { user: "$commenti.classifications.user", doc: "$_id", idx: "$idx" },
+                    votes: { $sum: 1 }
+                }
+            },
+            {
+                $group: {
+                    _id: "$_id.user",
+                    classified_comments: { $sum: 1 },
+                    total_classifications: { $sum: "$votes" }
+                }
+            },
+            { $sort: { classified_comments: -1, _id: 1 } }
+        ]);
+
+        // Ranking "competition": a pari punteggio stessa posizione (1, 2, 2, 4…)
+        let lastCount = null;
+        let lastRank = 0;
+        const ranked = rows.map((r, i) => {
+            if (r.classified_comments !== lastCount) {
+                lastRank = i + 1;
+                lastCount = r.classified_comments;
+            }
+            return {
+                rank: lastRank,
+                user: r._id,
+                classified_comments: r.classified_comments,
+                total_classifications: r.total_classifications
+            };
+        });
+
+        const me = (req.user && ranked.find((r) => r.user === req.user.username)) || null;
+
+        res.json({
+            total_users: ranked.length,
+            leaderboard: ranked.slice(0, limit),
+            me
+        });
+    } catch (err) {
+        console.error("Errore in /leaderboard:", err);
         res.status(500).json({ error: err.message });
     }
 });
@@ -184,7 +355,7 @@ router.get("/my-classifications", async (req, res) => {
  * @swagger
  * /api/comments/random-dois/{N}:
  *   get:
- *     summary: Restituisce solo N DOI randomici (senza commenti), dando priorità ai meno classificati
+ *     summary: Restituisce N DOI randomici (senza commenti); prima quelli con almeno un commento non classificato, poi gli altri
  *     parameters:
  *       - in: path
  *         name: N
@@ -198,21 +369,10 @@ router.get("/my-classifications", async (req, res) => {
  */
 router.get(["/random-dois", "/random-dois/:N"], async (req, res) => {
     try {
-       const N = Math.max(1, parseInt(req.params.N, 10) || 1);
-        const sampleSize = Math.max(50, N * 5);
+        const N = Math.max(1, parseInt(req.params.N, 10) || 1);
         const details = req.query.details === "1";
 
-        const rawSample = await Comment.aggregate([
-            { $sample: { size: sampleSize } },
-            { $project: {
-                doi: 1, title: 1, authors: 1, journal: 1, year: 1,
-                "commenti.classifications": 1
-            } }
-        ]);
-
-        rawSample.sort((a, b) => countClassifications(a) - countClassifications(b));
-
-        const selected = rawSample.slice(0, N).map((doc) =>
+        const selected = (await pickDois(N)).map((doc) =>
             details
                 ? { doi: doc.doi, title: doc.title || null, authors: doc.authors || [],
                     journal: doc.journal || null, year: doc.year || null }
@@ -229,24 +389,21 @@ router.get(["/random-dois", "/random-dois/:N"], async (req, res) => {
  * @swagger
  * /api/comments/random:
  *   get:
- *     summary: Restituisce un singolo DOI randomico con tutti i suoi commenti ordinati per timestamp
+ *     summary: Restituisce un singolo DOI randomico (priorità ai DOI con commenti non classificati) con tutti i suoi commenti ordinati per timestamp
  *     responses:
  *       200:
  *         description: Oggetto DOI con la lista dei commenti
  */
 router.get("/random", async (req, res) => {
     try {
-        const rawSample = await Comment.aggregate([
-            { $sample: { size: 50 } }
-        ]);
-
-        if (!rawSample || rawSample.length === 0) {
+        const [picked] = await pickDois(1);
+        if (!picked) {
             return res.status(404).json({ error: "Nessun DOI trovato nel database" });
         }
 
-        rawSample.sort((a, b) => countClassifications(a) - countClassifications(b));
-
-        res.json(formatThread(rawSample[0]));
+        // La selezione lavora su documenti "leggeri": qui carico il thread completo
+        const doc = await Comment.findById(picked._id).lean();
+        res.json(formatThread(doc));
     } catch (err) {
         console.error("Errore in /random:", err);
         res.status(500).json({ error: err.message });
