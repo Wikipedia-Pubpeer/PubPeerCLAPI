@@ -22,14 +22,6 @@ const parseTimestamp = (ts) => {
     return Number.isNaN(parsed) ? Number.MAX_SAFE_INTEGER : parsed;
 };
 
-const countClassifications = (thread) => {
-    if (!Array.isArray(thread.commenti)) return 0;
-    return thread.commenti.reduce(
-        (acc, c) => acc + (Array.isArray(c.classifications) ? c.classifications.length : 0),
-        0
-    );
-};
-
 const formatThread = (doc) => {
     if (!doc) return null;
 
@@ -81,29 +73,22 @@ const HAS_UNCLASSIFIED_COMMENT = {
     commenti: { $elemMatch: { "classifications.0": { $exists: false } } }
 };
 
-const LIGHT_PROJECTION = {
-    doi: 1, title: 1, authors: 1, journal: 1, year: 1,
-    "commenti.classifications": 1
-};
+const LIGHT_PROJECTION = { doi: 1, title: 1, authors: 1, journal: 1, year: 1 };
 
 /**
  * Restituisce fino a `limit` DOI (documenti "leggeri") in due fasi:
  *   1. prima i DOI con almeno un commento privo di classificazioni;
  *   2. solo se non bastano, gli altri DOI.
- * In ciascuna fase si campiona a caso e si preferiscono i DOI con meno
- * classificazioni totali (stessa euristica di prima).
+ * Dentro ciascuna fase l'ordine è puramente casuale ($sample), senza
+ * preferire i DOI con meno classificazioni.
  */
 const pickDois = async (limit) => {
-    const sampleSize = Math.max(50, limit * 5);
-    const takeFrom = async (match, remaining) => {
-        const sample = await Comment.aggregate([
+    const takeFrom = (match, size) =>
+        Comment.aggregate([
             { $match: match },
-            { $sample: { size: Math.max(sampleSize, remaining) } },
+            { $sample: { size } },
             { $project: LIGHT_PROJECTION }
         ]);
-        sample.sort((a, b) => countClassifications(a) - countClassifications(b));
-        return sample.slice(0, remaining);
-    };
 
     const prioritized = await takeFrom(HAS_UNCLASSIFIED_COMMENT, limit);
     if (prioritized.length >= limit) return prioritized;
