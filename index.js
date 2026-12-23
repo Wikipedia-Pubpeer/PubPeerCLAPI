@@ -18,7 +18,12 @@ const port = process.env.PORT || 3000;
 app.use(cors());
 app.use(bodyParser.json());
 
-const PUBLIC_PATHS = new Set(["/api/users/register", "/api/users/login"]);
+const PUBLIC_PATHS = new Set([
+    "/",
+    "/healthz",
+    "/api/users/register",
+    "/api/users/login"
+]);
 
 app.use((req, res, next) => {
   const cleanPath = req.path.replace(/\/+$/, "") || "/";
@@ -36,7 +41,7 @@ app.use((req, res, next) => {
 
   const decodedUser = verifyUserToken(token);
   if (!decodedUser) {
-    return res.status(401).json({ error: "Unauthorized: effettua il login per accedere" });
+    return res.status(401).json({ error: "Unauthorized: you must be logged in to access" });
   }
 
   // Rende username e group disponibili in tutte le rotte protette
@@ -51,13 +56,11 @@ const swaggerOptions = {
     info: {
       title: "Comment Classifier API",
       version: "1.0.0",
-      description: "API per classificazione commenti PubPeer",
+      description: "PubPeer comment classification API",
     },
     servers: [
       {
-        url: process.env.NODE_ENV === "production"
-          ? "https://pubpeerclassifierapi.onrender.com/"
-          : `http://localhost:${port}`,
+        url: "/",
       },
     ],
     components: {
@@ -83,14 +86,22 @@ app.use("/api/users", userRoutes);
 app.use("/api/admin", adminRoutes);
 
 app.get("/", (req, res) => {
-  res.send("Server Node.js con MongoDB e Swagger funzionante!");
+  res.status(200).json({ text: "Welcome to the PubPeer Classifier API endpoint." });
+});
+
+app.get("/healthz", (req, res) => {
+  const ready = mongoose.connection.readyState === 1;
+  res.status(ready ? 200 : 503).json({ ok: ready });
 });
 
 // ----------------- CONNECT MONGODB -----------------
 mongoose
   .connect(process.env.DB_URI)
   .then(() => {
-    console.log("MongoDB connesso");
+    console.log("MongoDB connected");
     app.listen(port, () => console.log(`Server running on port ${port}`));
   })
-  .catch((err) => console.error("Errore connessione MongoDB:", err));
+  .catch((err) => {
+    console.error("Error connecting to MongoDB:", err);
+    process.exit(1);
+  });
